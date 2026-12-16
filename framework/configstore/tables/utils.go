@@ -126,6 +126,19 @@ func RollingWindowStart(anchor time.Time, duration time.Duration, now time.Time)
 	return anchor.Add((elapsed / duration) * duration)
 }
 
+// rollingWindowExpired reports whether a window last reset at lastReset has already run out on its rolling
+// schedule, judged as the reset path would before calendar alignment applies. anchor falls back to lastReset.
+func rollingWindowExpired(duration string, anchor, lastReset, now time.Time) bool {
+	d, err := ParseDuration(duration)
+	if err != nil || d <= 0 {
+		return false
+	}
+	if anchor.IsZero() {
+		anchor = lastReset
+	}
+	return RollingWindowStart(anchor, d, now).After(lastReset)
+}
+
 // CountCalendarPeriods returns how many calendar-period boundaries the interval
 // (from, to] crosses for the given duration suffix. It counts exactly the
 // boundaries GetCalendarPeriodStart would produce, so "d" counts UTC days, "w"
