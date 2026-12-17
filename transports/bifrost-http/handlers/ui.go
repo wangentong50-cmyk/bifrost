@@ -55,6 +55,8 @@ type UIHandler struct {
 	shellRewriter ShellRewriter
 	// basePathShells maps embedded HTML paths to their base-path-adjusted copy; nil without a base path.
 	basePathShells map[string][]byte
+	// precompressed maps an embedded asset path to the stored compressed copies the build wrote for it.
+	precompressed map[string]precompressedSet
 }
 
 // NewUIHandler creates a new UIHandler instance. shellRewriter may be nil, in
@@ -70,6 +72,7 @@ func NewUIHandler(uiContent fs.FS, shellRewriter ShellRewriter, basePath string)
 		uiContent:      uiContent,
 		shellRewriter:  shellRewriter,
 		basePathShells: buildBasePathShells(uiContent, basePath),
+		precompressed:  findPrecompressed(uiContent),
 	}
 	// Only wire the dev-server proxy client when running in dev mode. Timeouts
 	// guard against the local Vite server hanging dashboard requests if it is
@@ -153,6 +156,12 @@ func (h *UIHandler) serveDashboard(ctx *fasthttp.RequestCtx) {
 	// Check if this is a static asset request (has file extension)
 	hasExtension := strings.Contains(filepath.Base(cleanPath), ".")
 
+	// Send the build's stored compressed copy when the browser accepts it. Checked before the
+	// plain read so a hit reads one file, not two.
+	if hasExtension && h.servePrecompressed(ctx, cleanPath) {
+		return
+	}
+
 	// Try to read the file from embedded filesystem
 	data, err := fs.ReadFile(h.uiContent, cleanPath)
 	if err != nil {
@@ -204,7 +213,14 @@ func (h *UIHandler) serveDashboard(ctx *fasthttp.RequestCtx) {
 		data = h.shellRewriter(ctx, data)
 	}
 
-	// Set content type based on file extension
+	setStaticHeaders(ctx, cleanPath)
+
+	// Send the file content
+	ctx.SetBody(data)
+}
+
+// setStaticHeaders sets the content type and cache policy for an embedded file at cleanPath.
+func setStaticHeaders(ctx *fasthttp.RequestCtx, cleanPath string) {
 	ext := filepath.Ext(cleanPath)
 	contentType := mime.TypeByExtension(ext)
 	if contentType == "" {
@@ -212,7 +228,6 @@ func (h *UIHandler) serveDashboard(ctx *fasthttp.RequestCtx) {
 	}
 	ctx.SetContentType(contentType)
 
-	// Set cache headers for static assets
 	if strings.HasPrefix(cleanPath, "ui/assets/") {
 		ctx.Response.Header.Set("Cache-Control", "public, max-age=31536000, immutable")
 	} else if ext == ".html" {
@@ -220,9 +235,121 @@ func (h *UIHandler) serveDashboard(ctx *fasthttp.RequestCtx) {
 	} else {
 		ctx.Response.Header.Set("Cache-Control", "public, max-age=3600")
 	}
+	if ext != ".html" {
+		// The same URL answers with a compressed or a plain body depending on Accept-Encoding.
+		ctx.Response.Header.Set(fasthttp.HeaderVary, fasthttp.HeaderAcceptEncoding)
+	}
+}
 
-	// Send the file content
-	ctx.SetBody(data)
+// precompressedSet is a bit set of precompressedEncodings indexes.
+type precompressedSet uint8
+
+// precompressedEncodings lists the stored copies the UI build writes next to a text asset
+// (ui/vitePrecompress.ts), in order of preference.
+var precompressedEncodings = [...]struct {
+	token  string
+	suffix string
+}{
+	{"br", ".br"},
+	{"gzip", ".gz"},
+}
+
+// findPrecompressed lists, once at startup, which embedded files have stored compressed copies,
+// so a request for a file without one costs a map lookup rather than failed reads.
+func findPrecompressed(uiContent fs.FS) map[string]precompressedSet {
+	found := map[string]precompressedSet{}
+	_ = fs.WalkDir(uiContent, "ui", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		for i, enc := range precompressedEncodings {
+			if original, ok := strings.CutSuffix(p, enc.suffix); ok && !strings.HasSuffix(original, ".html") {
+				found[original] |= 1 << i
+			}
+		}
+		return nil
+	})
+	if len(found) == 0 {
+		return nil
+	}
+	return found
+}
+
+// servePrecompressed sends the stored Brotli or gzip copy of cleanPath when the request
+// accepts that encoding and the build wrote one, and reports whether it did. HTML is never
+// served this way: the shell is rewritten per request, so a stored copy would be stale.
+// The embedded files are compressed once at build time, so this adds no compression work
+// per request.
+func (h *UIHandler) servePrecompressed(ctx *fasthttp.RequestCtx, cleanPath string) bool {
+	available := h.precompressed[cleanPath]
+	if available == 0 {
+		return false
+	}
+	acceptEncoding := ctx.Request.Header.Peek(fasthttp.HeaderAcceptEncoding)
+	if len(acceptEncoding) == 0 {
+		return false
+	}
+	for i, enc := range precompressedEncodings {
+		if available&(1<<i) == 0 || !acceptsEncoding(acceptEncoding, enc.token) {
+			continue
+		}
+		data, err := fs.ReadFile(h.uiContent, cleanPath+enc.suffix)
+		if err != nil {
+			continue
+		}
+		setStaticHeaders(ctx, cleanPath)
+		ctx.Response.Header.Set(fasthttp.HeaderContentEncoding, enc.token)
+		ctx.SetBody(data)
+		return true
+	}
+	return false
+}
+
+// acceptsEncoding reports whether an Accept-Encoding header value accepts token, either by
+// name or through "*", with a q-value above zero. Names compare case-insensitively. It scans
+// the header in place, without allocating.
+func acceptsEncoding(header []byte, token string) bool {
+	wildcard := false
+	for len(header) > 0 {
+		var part []byte
+		if i := bytes.IndexByte(header, ','); i >= 0 {
+			part, header = header[:i], header[i+1:]
+		} else {
+			part, header = header, nil
+		}
+		name, params, _ := bytes.Cut(part, []byte{';'})
+		name = bytes.TrimSpace(name)
+		switch {
+		case len(name) == len(token) && strings.EqualFold(string(name), token):
+			return !qualityIsZero(params)
+		case len(name) == 1 && name[0] == '*':
+			wildcard = !qualityIsZero(params)
+		}
+	}
+	return wildcard
+}
+
+// qualityIsZero reports whether an Accept-Encoding entry's parameters set q to zero.
+func qualityIsZero(params []byte) bool {
+	for len(params) > 0 {
+		var p []byte
+		if i := bytes.IndexByte(params, ';'); i >= 0 {
+			p, params = params[:i], params[i+1:]
+		} else {
+			p, params = params, nil
+		}
+		key, value, found := bytes.Cut(bytes.TrimSpace(p), []byte{'='})
+		if !found || len(key) != 1 || (key[0] != 'q' && key[0] != 'Q') {
+			continue
+		}
+		value = bytes.TrimSpace(value)
+		// A q-value is 0 when it is "0" optionally followed by "." and zeros (RFC 9110 12.4.2).
+		if len(value) == 0 || value[0] != '0' {
+			return false
+		}
+		return len(bytes.Trim(value[1:], "0")) == 0 || (value[1] == '.' && len(bytes.Trim(value[2:], "0")) == 0)
+	}
+	return false
 }
 
 // rootAbsoluteRef matches a src/href attribute pointing at a root-absolute path,
