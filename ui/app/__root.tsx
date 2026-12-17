@@ -16,8 +16,10 @@ export const Route = createRootRoute({
 		if (location.pathname === "/" || location.pathname === "") {
 			throw redirect({ to: "/login" });
 		}
-		return ensureNamespaces(routeNamespaces(location.pathname));
 	},
+	// Loaders run alongside the matched routes' code chunks, so the page's translation catalogs
+	// download in parallel with its code instead of before it, as they would in beforeLoad.
+	loader: ({ location }) => ensureNamespaces(routeNamespaces(location.pathname)),
 	component: RootComponent,
 });
 
