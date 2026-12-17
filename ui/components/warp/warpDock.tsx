@@ -96,6 +96,7 @@ export default function WarpDock({ children }: { children: React.ReactNode }) {
 						aria-orientation="vertical"
 						aria-label={t("warp.dock.resize")}
 						aria-valuemin={WARP_PANEL_MIN_WIDTH}
+						aria-valuemax={clampPanelWidth(Number.MAX_SAFE_INTEGER, getContainerWidth())}
 						aria-valuenow={panelWidth}
 						tabIndex={0}
 						data-dragging={dragging || undefined}
